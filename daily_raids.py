@@ -7,6 +7,9 @@ table images. GitHub Actions runs it on a schedule.
 
     python daily_raids.py            # fetch, post to Discord, save snapshot
     python daily_raids.py --dry-run  # fetch and write the images to out/ only
+    python daily_raids.py --dry-run --year  # same, plus a preview of the yearly post
+
+On the last reset of the year (December 31) it also posts the totals of the year.
 
 Settings are environment variables, see .github/workflows/daily-raids.yml.
 """
@@ -55,6 +58,7 @@ SHOW_GUILDS = env_int("SHOW_GUILDS", 20)  # rows in the guild image
 
 ROOT = Path(__file__).resolve().parent
 SNAPSHOT = ROOT / "data" / "snapshot.json"
+YEAR_SEED = "year_{year}.json"  # optional: baselines from before the yearly post existed
 OUT_DIR = ROOT / "out"
 API = "https://api.wynncraft.com/v3/leaderboards/{board}?resultLimit={limit}"
 USER_AGENT = "wynn-daily-raids (github.com/actions)"
@@ -132,16 +136,62 @@ def period_label(previous_iso, now, interim):
     return f"{first} – {last}"
 
 
+# ---------------------------------------------------------------- raid years
+
+def raid_year(now):
+    """The year of the raid day that is running now (after the Dec 31 reset: next year)."""
+    return (last_reset(now).date() + timedelta(days=1)).year
+
+
+def load_year(previous):
+    """Year state: the first [score, comp, gambits] seen this year per player/guild."""
+    if "year" in previous:
+        return previous["year"]
+    taken = datetime.fromisoformat(previous["taken_at"])
+    seed = ROOT / YEAR_SEED.format(year=raid_year(taken))
+    if seed.exists():
+        return json.loads(seed.read_text(encoding="utf-8"))
+    return new_year(previous["boards"], taken)
+
+
+def new_year(boards, now):
+    since = now.astimezone(TZ).date().isoformat()
+    return {"year": raid_year(now), "since": {b: since for b in boards}, "boards": boards}
+
+
+def track_newcomers(year, boards, now):
+    """Give players, guilds and raids that weren't tracked yet a baseline from now on."""
+    today = now.astimezone(TZ).date().isoformat()
+    for board, entries in boards.items():
+        year["since"].setdefault(board, today)
+        known = year["boards"].setdefault(board, {})
+        for uuid, values in entries.items():
+            known.setdefault(uuid, values)
+
+
 # ---------------------------------------------------------------- image
 
 SS = 2  # draw at twice the size and scale down, for smooth edges
-PAGE_BG = (13, 15, 20)
-CARD_BG = (22, 25, 33)
-ROW_ALT = (28, 32, 42)
-DIVIDER = (52, 58, 74)
-ACCENT = (167, 139, 250)
-TEXT = (226, 230, 238)
-MUTED = (128, 137, 156)
+DAILY_THEME = {
+    "page": (13, 15, 20),
+    "card": (22, 25, 33),
+    "row_alt": (28, 32, 42),
+    "divider": (52, 58, 74),
+    "accent": (167, 139, 250),
+    "text": (226, 230, 238),
+    "muted": (128, 137, 156),
+    "border": None,
+}
+YEAR_THEME = {  # gold on burgundy
+    "page": (18, 9, 13),
+    "card": (38, 18, 26),
+    "row_alt": (50, 25, 34),
+    "divider": (112, 74, 58),
+    "accent": (245, 196, 94),
+    "text": (250, 240, 226),
+    "muted": (184, 150, 146),
+    "border": (150, 112, 58),
+}
 
 FONTS = {
     False: ["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "segoeui.ttf", "arial.ttf"],
@@ -178,8 +228,8 @@ def table_cells(rows):
     ]
 
 
-def render_table(heading, subtitle, rows):
-    """Draw the daily table as a rounded card with a heading; returns PNG bytes."""
+def render_table(heading, subtitle, rows, theme=DAILY_THEME):
+    """Draw a table as a rounded card with a heading; returns PNG bytes."""
     s = SS
     f_heading, f_sub = font(40 * s, bold=True), font(24 * s)
     f_head = font(20 * s, bold=True)
@@ -201,15 +251,16 @@ def render_table(heading, subtitle, rows):
     card_h = top_h + row_h * (len(cells) + 1) + pad
     width, height = card_w + 2 * margin, card_h + 2 * margin
 
-    img = Image.new("RGB", (width, height), PAGE_BG)
+    img = Image.new("RGB", (width, height), theme["page"])
     d = ImageDraw.Draw(img)
     x0, y0 = margin, margin
-    d.rounded_rectangle([x0, y0, x0 + card_w, y0 + card_h], radius=22 * s, fill=CARD_BG)
+    d.rounded_rectangle([x0, y0, x0 + card_w, y0 + card_h], radius=22 * s, fill=theme["card"],
+                        outline=theme["border"], width=2 * s if theme["border"] else 0)
 
     # heading with an accent bar
-    d.rounded_rectangle([x0 + pad, y0 + 30 * s, x0 + pad + 7 * s, y0 + 102 * s], radius=4 * s, fill=ACCENT)
-    d.text((x0 + pad + 24 * s, y0 + 28 * s), heading, font=f_heading, fill=TEXT, anchor="lt")
-    d.text((x0 + pad + 24 * s, y0 + 80 * s), subtitle, font=f_sub, fill=MUTED, anchor="lt")
+    d.rounded_rectangle([x0 + pad, y0 + 30 * s, x0 + pad + 7 * s, y0 + 102 * s], radius=4 * s, fill=theme["accent"])
+    d.text((x0 + pad + 24 * s, y0 + 28 * s), heading, font=f_heading, fill=theme["text"], anchor="lt")
+    d.text((x0 + pad + 24 * s, y0 + 80 * s), subtitle, font=f_sub, fill=theme["muted"], anchor="lt")
 
     def draw_cell(i, x, w, y, value, fnt, color):
         mid = y + row_h / 2
@@ -223,23 +274,23 @@ def render_table(heading, subtitle, rows):
     y = y0 + top_h
     x = x0
     for i, (label, w) in enumerate(zip(labels, widths)):
-        draw_cell(i, x, w, y, label, f_head, ACCENT if i == RUNS_COL else MUTED)
+        draw_cell(i, x, w, y, label, f_head, theme["accent"] if i == RUNS_COL else theme["muted"])
         x += w
     y += row_h
-    d.line([x0 + pad, y, x0 + card_w - pad, y], fill=DIVIDER, width=2 * s)
+    d.line([x0 + pad, y, x0 + card_w - pad, y], fill=theme["divider"], width=2 * s)
 
     for n, values in enumerate(cells):
         if n % 2:
             d.rounded_rectangle([x0 + 10 * s, y + 3 * s, x0 + card_w - 10 * s, y + row_h - 3 * s],
-                                radius=12 * s, fill=ROW_ALT)
+                                radius=12 * s, fill=theme["row_alt"])
         x = x0
         for i, (value, w) in enumerate(zip(values, widths)):
             if i == RUNS_COL:
-                draw_cell(i, x, w, y, value, f_bold, ACCENT)
+                draw_cell(i, x, w, y, value, f_bold, theme["accent"])
             elif i in (0, 1):
-                draw_cell(i, x, w, y, value, f_cell, MUTED)
+                draw_cell(i, x, w, y, value, f_cell, theme["muted"])
             else:
-                draw_cell(i, x, w, y, value, f_cell, TEXT)
+                draw_cell(i, x, w, y, value, f_cell, theme["text"])
             x += w
         y += row_h
 
@@ -305,6 +356,34 @@ def build_messages(boards, previous, now, interim):
     return messages
 
 
+def build_year_messages(boards, year):
+    label = year["year"]
+    messages = []
+    for short, full, key in RAIDS:
+        guilds = daily_rows(boards[f"{key}SrGuilds"], year["boards"].get(f"{key}SrGuilds", {}))
+        players = daily_rows(boards[f"{key}SrPlayers"], year["boards"].get(f"{key}SrPlayers", {}))
+        since = year["since"].get(f"{key}SrPlayers", "")
+        partial = since > f"{label}-01-01"  # tracking started during the year
+        period = f"Since {since}" if partial else f"Year {label}"
+        images = []
+        for kind, rows, show in (("Guild", guilds, SHOW_GUILDS), ("Player", players, SHOW_PLAYERS)):
+            if rows:
+                shown = rows[:show]
+                subtitle = f"{period}  ·  top {len(shown)} of {len(rows)} {kind.lower()}s"
+                png = render_table(f"{short} {kind} Raids {label}", subtitle, shown, YEAR_THEME)
+                images.append((f"{short}_{kind.lower()}s_year_{label}.png", png))
+        if images:
+            line = f"Yearly raids for **{label}**"
+            if partial:
+                line += f" (tracked since {since})"
+            totals = (
+                f"Total completions: **{sum(r['comp'] for r in guilds):,}** by the top {GUILD_LIMIT} guilds, "
+                f"**{sum(r['comp'] for r in players):,}** by the top {PLAYER_LIMIT} players"
+            )
+            messages.append((f"## {full} ({short}): {label}\n{line}\n{totals}", images))
+    return messages
+
+
 def main():
     dry_run = "--dry-run" in sys.argv
     # one or more webhook URLs, one per line, to post in several channels
@@ -343,6 +422,19 @@ def main():
     else:
         messages = build_messages(boards, previous, now, interim)
 
+    values = {
+        board: {uuid: [e["score"], e["comp"], e["gambits"]] for uuid, e in entries.items()}
+        for board, entries in boards.items()
+    }
+    year = load_year(previous) if previous else new_year(values, now)
+    year_over = not interim and raid_year(now) > year["year"]
+    if year_over or (dry_run and "--year" in sys.argv):
+        messages += build_year_messages(boards, year)
+    if year_over:
+        year = new_year(values, now)
+    else:
+        track_newcomers(year, values, now)
+
     if dry_run:
         OUT_DIR.mkdir(exist_ok=True)
         for content, images in messages:
@@ -360,10 +452,8 @@ def main():
     if previous is None or not interim:
         snapshot = {
             "taken_at": now.isoformat(timespec="seconds"),
-            "boards": {
-                board: {uuid: [e["score"], e["comp"], e["gambits"]] for uuid, e in entries.items()}
-                for board, entries in boards.items()
-            },
+            "boards": values,
+            "year": year,
         }
         SNAPSHOT.parent.mkdir(exist_ok=True)
         SNAPSHOT.write_text(json.dumps(snapshot, separators=(",", ":")), encoding="utf-8")
